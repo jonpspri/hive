@@ -244,9 +244,45 @@ else
   fi
 fi
 
+# ── F6 hardening: disarm agent-side merge paths ──
+# The ONLY merge path is the deterministic pipeline: merge-gate.sh decides,
+# merge-executor.sh executes. Agents are never instructed to merge, may never
+# use --admin, and cannot reach the merge button through 'gh api' or GraphQL
+# mutations (enforced below).
+CALLER_IS_AGENT=false
+if [ -n "${HIVE_AGENT:-}" ] || [ -n "${HIVE_AGENT_ID:-}" ] || [ "${HIVE_CONTRIBUTOR_MODE:-}" = "true" ]; then
+  CALLER_IS_AGENT=true
+fi
+# 'full' policy mode (ACMM) == ISSUES_PRS_MERGE. An agent whose mode cannot be
+# determined (no mode file, no env) is treated as NON-full — fail closed.
+IS_FULL_MODE=false
+if [ "${AGENT_MODE:-}" = "ISSUES_PRS_MERGE" ] && [ "${HIVE_CONTRIBUTOR_MODE:-}" != "true" ]; then
+  IS_FULL_MODE=true
+fi
+
 # Enforce merge gate — only PRs in merge-eligible.json can be merged
 MERGE_ELIGIBLE_FILE="/var/run/hive-metrics/merge-eligible.json"
 if [ "$subcmd" = "pr" ] && [ "$action" = "merge" ]; then
+  # F6: --admin bypasses branch protection — no agent may use it, full mode or
+  # not. Merges that legitimately need admin rights happen in merge-executor.sh.
+  if $CALLER_IS_AGENT; then
+    for arg in "${args[@]}"; do
+      if [ "$arg" = "--admin" ]; then
+        echo "⛔ BLOCKED: --admin merges are disabled for agents (F6)." >&2
+        echo "Merges are performed by the pipeline (merge-gate.sh + merge-executor.sh)." >&2
+        exit 1
+      fi
+    done
+  fi
+  # F6: agents whose policy mode is not 'full' may not merge at all. Named
+  # non-full modes already exited in the mode block above; this catches
+  # unknown/absent mode (fail closed) and contributor mode.
+  if $CALLER_IS_AGENT && ! $IS_FULL_MODE; then
+    echo "⛔ BLOCKED: merging requires full policy mode; agents do not merge (F6)." >&2
+    echo "Merges are performed by the pipeline (merge-gate.sh + merge-executor.sh)." >&2
+    exit 1
+  fi
+  pr_num=""
   pr_num=""
   pr_repo=""
   skip_next=false
@@ -285,7 +321,7 @@ try:
     with open(merge_file) as f:
         data = json.load(f)
     for pr in data.get('merge_eligible', []):
-        if str(pr.get('number')) == pr_num_arg:
+        if str(pr.get('number')) == pr_num_arg and not pr.get('held'):
             if not repo_filter or pr.get('repo','') == repo_filter:
                 print('yes')
                 sys.exit(0)
@@ -308,8 +344,84 @@ except Exception as e:
   fi
 fi
 
-# Block gh api calls that list issues or pulls (global)
+# ── gh api hardening (F6): allowlist by HTTP method ──
+# Read-only GET stays allowed for everyone. Write methods (POST/PUT/PATCH/
+# DELETE — explicit via -X/--method, or implied by body flags such as
+# -f/--field/--input, which make gh default to POST) are blocked for any agent
+# whose policy mode is not full. The merge button itself — the
+# /pulls/N/merge endpoint and GraphQL mutations (e.g. mergePullRequest) — is
+# blocked for ALL wrapper callers, always: merges go through merge-gate.sh +
+# merge-executor.sh only.
 if [ "$subcmd" = "api" ]; then
+  api_method=""
+  api_has_body=false
+  api_endpoint=""
+  skip_next=false
+  prev_flag=""
+  query_blob=""
+  for arg in "${args[@]}"; do
+    if $skip_next; then
+      case "$prev_flag" in
+        -X|--method) api_method=$(printf '%s' "$arg" | tr '[:lower:]' '[:upper:]') ;;
+        -f|--field|-F|--raw-field) api_has_body=true; query_blob="$query_blob $arg" ;;
+      esac
+      skip_next=false
+      continue
+    fi
+    case "$arg" in
+      -X|--method) prev_flag="$arg"; skip_next=true ;;
+      -X?*) api_method=$(printf '%s' "${arg#-X}" | tr '[:lower:]' '[:upper:]') ;;
+      --method=*) api_method=$(printf '%s' "${arg#--method=}" | tr '[:lower:]' '[:upper:]') ;;
+      -f|--field|-F|--raw-field) prev_flag="$arg"; api_has_body=true; skip_next=true ;;
+      -f?*|-F?*) api_has_body=true; query_blob="$query_blob ${arg#-?}" ;;
+      --field=*|--raw-field=*) api_has_body=true; query_blob="$query_blob ${arg#*=}" ;;
+      --input) prev_flag="$arg"; api_has_body=true; skip_next=true ;;
+      --input=*) api_has_body=true ;;
+      -H|--header|--jq|-q|--template|--cache|--hostname|--preview) prev_flag="$arg"; skip_next=true ;;
+      -*) ;;
+      -*) ;;
+      *)
+        # First positional is the 'api' subcommand itself — skip it; the
+        # second positional is the endpoint.
+        if [ -z "$api_endpoint" ] && [ "$arg" != "api" ]; then
+          api_endpoint="$arg"
+        fi
+        ;;
+    esac
+  done
+  # gh defaults to POST when body flags are present without an explicit method.
+  if [ -z "$api_method" ]; then
+    if $api_has_body; then api_method="POST"; else api_method="GET"; fi
+  fi
+
+  # Merge-button bypasses are blocked unconditionally, for every caller.
+  case "$api_endpoint" in
+    */pulls/*/merge|*/pulls/*/merge\?*)
+      if [ "$api_method" != "GET" ]; then
+        echo "⛔ BLOCKED: merging via the API is disabled (F6)." >&2
+        echo "Merges go through merge-gate.sh + merge-executor.sh only." >&2
+        exit 1
+      fi
+      ;;
+  esac
+  case "$api_endpoint" in
+    graphql|/graphql)
+      if printf '%s' "$query_blob" | grep -qiE '(^|[^A-Za-z_])mutation([^A-Za-z_]|$)'; then
+        echo "⛔ BLOCKED: GraphQL mutations are disabled (F6)." >&2
+        echo "Merges go through merge-gate.sh + merge-executor.sh only." >&2
+        exit 1
+      fi
+      ;;
+  esac
+
+  # Allowlist for non-full agents: read-only GET only.
+  if $CALLER_IS_AGENT && ! $IS_FULL_MODE && [ "$api_method" != "GET" ]; then
+    echo "⛔ BLOCKED: gh api write methods (${api_method}) are disabled for agents without full policy mode (F6)." >&2
+    echo "Read-only 'gh api <endpoint>' (GET) remains available." >&2
+    exit 1
+  fi
+
+  # Block gh api calls that list issues or pulls (global)
   for arg in "${args[@]}"; do
     case "$arg" in
       repos/*/issues\?*|repos/*/issues|repos/*/pulls\?*|repos/*/pulls)

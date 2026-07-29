@@ -741,6 +741,10 @@ done
 # configured, and a stale actionable.json causes agents to miss new issues.
 /tmp/hive/bin/enumerate-actionable.sh 2>/dev/null || log "WARN: enumerate-actionable.sh failed (non-fatal)"
 /tmp/hive/bin/merge-gate.sh 2>/dev/null || log "WARN: merge-gate.sh failed (non-fatal)"
+# Execute merges for gate-approved PRs. Merging is a pipeline responsibility —
+# agents are never armed with merge instructions (F6). The executor is a no-op
+# unless explicitly enabled (HIVE_MERGE_EXECUTOR=1, ACMM L6, or project config).
+/tmp/hive/bin/merge-executor.sh 2>/dev/null || log "WARN: merge-executor.sh failed (non-fatal)"
 /tmp/hive/bin/copilot-comment-checker.sh 2>/dev/null || log "WARN: copilot-comment-checker.sh failed (non-fatal)"
 
 # Build inline work list for scanner kick message (agents must NOT list issues/PRs themselves)
@@ -818,10 +822,9 @@ SCANNER_MSG="[agent:scanner] [KICK] git pull /tmp/hive. ${_SCANNER_POLICY_INSTR}
 ${_GH_AUTH_INSTR}
 YOUR WORK LIST (pre-filtered — hold/ADOPTERS/drafts excluded, classified):
 ${_WORK_LIST}${_CLUSTER_SECTION}${_MERGE_INLINE}
-⛔ NEVER run gh issue list, gh pr list, gh search issues, or gh search prs — the work list above is your ONLY source. You may use gh issue view, gh pr view, gh pr merge, gh pr create on individual items.
+⛔ NEVER run gh issue list, gh pr list, gh search issues, or gh search prs — the work list above is your ONLY source. You may use gh issue view, gh pr view, gh pr create on individual items.
 ⛔ NEVER post @copilot or @claude comments on issues. NEVER use gh issue comment to dispatch work. NEVER assign copilot-swe-agent[bot]. Posting @copilot comments does nothing and wastes cycles.
-⛔ MERGE DISCIPLINE: You may ONLY merge PRs listed in the MERGE-READY section above. If no MERGE-READY section exists, merge NOTHING. NEVER merge a PR you created in this session — it must pass CI first and appear in a future kick's MERGE-READY list. Before merging, run 'gh pr checks <number> --repo <repo>' and verify every line shows 'pass' (ignore 'tide'). If ANY check is 'fail' or 'pending', do NOT merge — wait for the next kick.
-⛔ MERGE METHOD: ALWAYS use 'gh pr merge <number> --admin --squash --repo <repo>' for ALL repos (console, docs, console-kb, etc.). Do NOT rely on Tide or Prow to merge — Prow jobs may not trigger for bot-authored PRs. The --admin flag bypasses branch protection. Never use /lgtm or /approve as a merge strategy.
+⛔ NO MERGING: Agents NEVER merge PRs. Merges are executed ONLY by the deterministic pipeline (merge-gate.sh + merge-executor.sh) after all CI checks pass and the hold-label gate clears. The MERGE-READY section above is informational — those PRs are handled by the pipeline, not by you. Do NOT run 'gh pr merge' (the wrapper blocks it), do NOT use --admin, and do NOT use 'gh api' write methods (POST/PUT/PATCH/DELETE) or GraphQL mutations to force a merge — all are blocked.
 WORKFLOW: Dispatch a sub-agent for each issue (use the Agent tool). Each agent does: 1) git worktree add /tmp/fix-NNNN -b fix/NNNN from the repo checkout, 2) cd into worktree, read the issue with gh issue view, make the fix, 3) git add + git commit -s, 4) git push origin fix/NNNN, 5) gh pr create --body 'Fixes #NNNN'. Dispatch 4-6 agents IN PARALLEL — do not work issues one-at-a-time. Use the model_recommendation for each issue (S=haiku, M=sonnet, C=opus). Bundle clustered issues into 1 agent per cluster. Skip issues with lane!=scanner. Do NOT stand by — if issues exist, work them. NEVER run vitest, npm test, npm run build, tsc, or any test/build locally. Beads: ~/scanner-beads"
 
 # Build live health preamble for ci-maintainer — tells it exactly what's red RIGHT NOW
@@ -886,7 +889,7 @@ GA4: ${_GA4_SUMMARY}"
 fi
 CI_MAINTAINER_MSG="[agent:ci-maintainer] [KICK] ${_HEALTH_PREAMBLE}git pull /tmp/hive. ${_REVIEWER_POLICY_INSTR}${_GA4_PREAMBLE}${_COPILOT_PREAMBLE}
 ${_GH_AUTH_INSTR}
-Fix REDs (NOT Playwright — file issues only, scanner owns Playwright fixes), merge green PRs. Copilot comments and GA4 data above are pre-computed — do NOT re-query. Read /var/run/hive-metrics/copilot-comments.json and /var/run/hive-metrics/ga4-anomalies.json for full details. Beads: ~/ci-maintainer-beads"
+Fix REDs (NOT Playwright — file issues only, scanner owns Playwright fixes), and unblock green PRs (rebase, fix CI) — the pipeline merges them, agents NEVER run gh pr merge. Copilot comments and GA4 data above are pre-computed — do NOT re-query. Read /var/run/hive-metrics/copilot-comments.json and /var/run/hive-metrics/ga4-anomalies.json for full details. Beads: ~/ci-maintainer-beads"
 
 if policy_changed "architect"; then
   _ARCHITECT_POLICY_INSTR="Read your CLAUDE.md."
@@ -1111,7 +1114,7 @@ else
 fi
 SUPERVISOR_MSG="[agent:supervisor] [KICK] MONITORING PASS ${_now_et}. ${_SUPERVISOR_POLICY_INSTR}
 ${_GH_AUTH_INSTR}
-Check all agent panes, merge green PRs, unstick idle agents. Beads: ~/supervisor-beads"
+Check all agent panes, unstick idle agents. Merging is done by the pipeline — never merge PRs yourself. Beads: ~/supervisor-beads"
 
 case "$TARGET" in
   scanner)
