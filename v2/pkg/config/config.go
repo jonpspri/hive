@@ -1175,6 +1175,26 @@ type HubConfig struct {
 	DisabledTiers                 []string            `yaml:"disabled_tiers"`
 	TierLimits                    map[string]TierRate `yaml:"tier_limits"`
 	SnapshotIntervalMin           int                 `yaml:"snapshot_interval_min"`
+	// UpgradePolicy constrains hub-issued image changes (F12). The spoke
+	// trusts the hub for coordination, NOT for code provenance: even with TLS
+	// and the shared bearer secret, a compromised hub must not be able to roll
+	// this spoke to an arbitrary image. Values:
+	//   allow_minor (default) - accept only tags on the same major version
+	//                           line as the running build (e.g. v2.x.y, v2-*).
+	//   allow_patch           - accept only tags on the same major.minor line.
+	//   pin                   - never accept a hub-issued image change.
+	UpgradePolicy string `yaml:"upgrade_policy"`
+	// UpgradeImagePrefix is the only image repository the spoke will patch its
+	// own deployment to when the hub sends UpgradeTo/SwitchToTag. Default:
+	// ghcr.io/kubestellar/hive. Tags that do not parse under the docker tag
+	// grammar are rejected regardless of policy.
+	UpgradeImagePrefix string `yaml:"upgrade_image_prefix"`
+	// AcceptGitHubAppConfig opts in to receiving GitHub App credentials (a
+	// private key written to /data/gh-app-key.pem) via the heartbeat response.
+	// Default false: a hub that pushes key material unsolicited is ignored and
+	// the attempt is logged (F12). Set true only when provisioning this spoke's
+	// GitHub App through the hub.
+	AcceptGitHubAppConfig bool `yaml:"accept_github_app_config"`
 }
 
 type TierRate struct {
@@ -1715,6 +1735,12 @@ func (c *Config) applyDefaults() {
 	if c.Hub.URL == "" {
 		c.Hub.URL = "https://hive.kubestellar.io"
 		c.Hub.IsPublic = true
+	}
+	if c.Hub.UpgradePolicy == "" {
+		c.Hub.UpgradePolicy = "allow_minor"
+	}
+	if c.Hub.UpgradeImagePrefix == "" {
+		c.Hub.UpgradeImagePrefix = "ghcr.io/kubestellar/hive"
 	}
 	for name, agent := range c.Agents {
 		agent.name = name

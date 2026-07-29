@@ -1628,6 +1628,15 @@ func main() {
 		// fixed interval comfortably under that 5-min threshold so every hive,
 		// regardless of ACMM level, stays fresh on the hub.
 		const heartbeatSendInterval = 2 * time.Minute
+		// F12: the spoke verifies every class of hub-issued instruction against
+		// its LOCAL policy before acting. The hub is trusted for coordination,
+		// not for code provenance or key material.
+		hubTrust := hub.HubTrustPolicy{
+			UpgradePolicy:     cfg.Hub.UpgradePolicy,
+			ImagePrefix:       cfg.Hub.UpgradeImagePrefix,
+			CurrentRef:        gitBranch,
+			AcceptKeyMaterial: cfg.Hub.AcceptGitHubAppConfig,
+		}
 		go hub.StartHeartbeat(ctx, hubURL, func() *hub.HeartbeatPayload {
 			if !cfg.Hub.Enabled {
 				return nil
@@ -1745,6 +1754,9 @@ func main() {
 				CVEsClosed:     cvesClosed,
 			}
 		}, heartbeatSendInterval, logger, hub.UpgradeCallback(func(targetSHA string) {
+			if err := hub.VerifyHubInstruction(logger, hubTrust, hub.HubInstruction{Kind: hub.InstructionUpgradeSHA, SHA: targetSHA}); err != nil {
+				return
+			}
 			const upgradeMarkerPath = "/data/upgrade-requested"
 
 			// Never self-upgrade to the commit we are already running. The hub
@@ -1845,6 +1857,9 @@ func main() {
 			logger.Info("waiting for SIGTERM after rolling restart")
 			<-ctx.Done()
 		}), hub.GitHubAppConfigCallback(func(ghCfg *hub.HeartbeatGitHubAppConfig) {
+			if err := hub.VerifyHubInstruction(logger, hubTrust, hub.HubInstruction{Kind: hub.InstructionGitHubAppConfig, GitHubApp: ghCfg}); err != nil {
+				return
+			}
 			logger.Info("received github app config via heartbeat",
 				"app_id", ghCfg.AppID,
 				"installation_id", ghCfg.InstallationID,
@@ -1902,11 +1917,19 @@ func main() {
 			}
 		}), hub.SwitchBranchCallback(func(tag string) {
 			// Branch switch delivered via heartbeat (the hub couldn't reach
-			// this cluster over kubectl). Patch our OWN deployment image via
-			// the in-cluster K8s API — the pod has no kubectl binary, but its
+			// this cluster over kubectl). Verify the tag against local policy
+			// FIRST (F12), then patch our OWN deployment image via the
+			// in-cluster K8s API — the pod has no kubectl binary, but its
 			// SA holds the hive-self-upgrade role (patch on deployment/hive).
 			// K8s then rolls the pod onto the new tag.
-			image := "ghcr.io/kubestellar/hive:" + tag
+			if err := hub.VerifyHubInstruction(logger, hubTrust, hub.HubInstruction{Kind: hub.InstructionSwitchTag, Tag: tag}); err != nil {
+				return
+			}
+			imagePrefix := cfg.Hub.UpgradeImagePrefix
+			if imagePrefix == "" {
+				imagePrefix = hub.DefaultHubImagePrefix
+			}
+			image := imagePrefix + ":" + tag
 			if err := hub.SwitchImageSelf(logger, image); err != nil {
 				logger.Warn("branch switch via heartbeat failed", "tag", tag, "image", image, "error", err)
 				return
@@ -1917,6 +1940,10 @@ func main() {
 			// heartbeat-only spoke without any kubectl push. The dashboard reads
 			// cfg.Dashboard.AuthorizedUsers live on each login, so updating it in
 			// place is enough. Only log when it actually changes to avoid noise.
+			// F12: sanity-validate the list before applying it.
+			if err := hub.VerifyHubInstruction(logger, hubTrust, hub.HubInstruction{Kind: hub.InstructionAuthorizedUsers, AuthorizedUsers: users}); err != nil {
+				return
+			}
 			if !sameStringSlice(cfg.Dashboard.AuthorizedUsers, users) {
 				logger.Info("authorized users updated from hub heartbeat",
 					"was", len(cfg.Dashboard.AuthorizedUsers), "now", len(users))
@@ -1993,6 +2020,10 @@ func main() {
 			// store the key in our OWN per-gateway secret-file store and create the
 			// "openrouter" gateway. The hub drains the delivery after sending, so
 			// this fires once per fund; the key value is never logged.
+			// F12: sanity-validate the gateway before storing its key.
+			if err := hub.VerifyHubInstruction(logger, hubTrust, hub.HubInstruction{Kind: hub.InstructionGateway, Gateway: gw}); err != nil {
+				return
+			}
 			if gw == nil || gw.Key == "" {
 				return
 			}

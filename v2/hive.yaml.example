@@ -188,6 +188,39 @@ github:
   # installation_id: 67890
   # key_file: /secrets/gh-app-key.pem
 
+# Hive Hub — registration and heartbeat to the hosted hub (optional)
+# hub:
+#   enabled: true
+#   url: https://hive.kubestellar.io
+#
+#   # SECURITY (F12) — spoke-side verification of hub-issued instructions.
+#   # The hub↔spoke channel is TLS + one static bearer secret, so the spoke
+#   # trusts the hub for coordination but NOT for code provenance: every
+#   # instruction in a heartbeat response (upgrade_to, switch_to_tag,
+#   # github_app_config, authorized_users, pending_gateway) is verified
+#   # against the local policy below before the spoke acts on it.
+#
+#   # upgrade_policy constrains hub-issued image changes:
+#   #   allow_minor (default) — accept only tags on the same major version
+#   #       line as this build (a v2 spoke takes v2.1.3 / v2-latest, never
+#   #       v3-* or a non-version tag).
+#   #   allow_patch — accept only tags on the same major.minor line.
+#   #   pin         — never accept a hub-issued image change.
+#   upgrade_policy: allow_minor
+#
+#   # upgrade_image_prefix is the only image repository this spoke will
+#   # patch its own deployment to. Default: ghcr.io/kubestellar/hive.
+#   # upgrade_image_prefix: ghcr.io/kubestellar/hive
+#
+#   # accept_github_app_config opts in to receiving GitHub App credentials
+#   # (a private key written 0600 to /data/gh-app-key.pem) via heartbeat.
+#   # Default false — unsolicited key material from the hub is rejected and
+#   # logged. Set true only while provisioning the App through the hub.
+#   accept_github_app_config: false
+#
+#   contribute:
+#     enabled: true
+
 # Notifications — configure one or more channels
 notifications:
   ntfy:
