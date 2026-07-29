@@ -181,7 +181,9 @@ func TestHandleHealthCheck(t *testing.T) {
 func TestHandleHeartbeatNoAuth(t *testing.T) {
 	srv := NewHubServer(0, slog.Default(), "test", "v2")
 	srv.hubSecret = "secret123"
-	req := httptest.NewRequest("POST", "/api/heartbeat", nil)
+	// A well-formed payload with no credentials must reach the auth check
+	// (which now runs after parsing — F4) and be rejected.
+	req := httptest.NewRequest("POST", "/api/heartbeat", strings.NewReader(`{"hive_id":"h1"}`))
 	w := httptest.NewRecorder()
 	srv.mux.ServeHTTP(w, req)
 	if w.Code != http.StatusUnauthorized {

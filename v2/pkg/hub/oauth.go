@@ -132,10 +132,20 @@ func (s *HubServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request) 
 
 	s.logger.Info("audit: hub OAuth login", "user", user.Login)
 
-	// Set cookie with user info (simple JSON cookie for now)
+	// SECURITY (F4): the session cookie is HMAC-signed (see session.go). An
+	// unsigned or tampered value is rejected on every read, so a forged
+	// `Cookie: hive_hub_user=<admin>` no longer authenticates. If the signing
+	// key is unavailable we fail closed (no cookie, 500) rather than falling
+	// back to an unsigned cookie.
+	sessionValue, err := mintHubSessionCookie(user.Login, time.Now())
+	if err != nil {
+		s.logger.Warn("OAuth: failed to sign session cookie", "error", err)
+		http.Error(w, "session signing failed", http.StatusInternalServerError)
+		return
+	}
 	cookie := &http.Cookie{
-		Name:     "hive_hub_user",
-		Value:    user.Login,
+		Name:     hubSessionCookieName,
+		Value:    sessionValue,
 		Path:     "/",
 		Domain:   ".hive.kubestellar.io",
 		MaxAge:   86400 * cookieMaxAgeDays,
@@ -163,22 +173,17 @@ func (s *HubServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *HubServer) handleAuthUser(w http.ResponseWriter, r *http.Request) {
-	cookie, err := r.Cookie("hive_hub_user")
-	if err != nil || cookie.Value == "" {
+	username := sessionUserFromRequest(r)
+	if username == "" || loadSaaSUser(username) == nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"authenticated":false}`))
 		return
 	}
-	if loadSaaSUser(cookie.Value) == nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"authenticated":false}`))
-		return
-	}
-	isAdmin := cookie.Value == hubAdminUsername
+	isAdmin := username == hubAdminUsername
 	data, err := json.Marshal(map[string]any{
 		"authenticated": true,
-		"login":         cookie.Value,
-		"avatar_url":    fmt.Sprintf("https://github.com/%s.png", cookie.Value),
+		"login":         username,
+		"avatar_url":    fmt.Sprintf("https://github.com/%s.png", username),
 		"hub_admin":     isAdmin,
 	})
 	if err != nil {

@@ -421,13 +421,8 @@ func (s *HubServer) Shutdown(timeout time.Duration) error {
 }
 
 func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
-	if s.hubSecret != "" {
-		auth := r.Header.Get("Authorization")
-		if !strings.HasPrefix(auth, "Bearer ") || !secureCompareHub(strings.TrimPrefix(auth, "Bearer "), s.hubSecret) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-	}
+	// NOTE: authentication happens AFTER the body is parsed, because the
+	// per-spoke credential check (F4) needs the claimed hive_id.
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxPayloadBytes))
 	if err != nil {
@@ -453,6 +448,23 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	payload.GitHash = shortSHA(payload.GitHash)
 	if !isValidName(payload.HiveID) {
 		http.Error(w, "invalid hive_id", http.StatusBadRequest)
+		return
+	}
+
+	// SECURITY (F4): heartbeat auth has two credential classes (the trust
+	// model is documented in spoke_tokens.go):
+	//   - per-spoke token: the steady-state credential; required for delivery
+	//     of key material (GitHub App private keys).
+	//   - hub_secret: bootstrap/registration ONLY. It still authenticates
+	//     plain heartbeats so un-upgraded spokes keep working, but it no
+	//     longer unlocks key delivery, and it is no longer disclosable via
+	//     /api/hub/version. Leaving hub_secret unset disables the bootstrap
+	//     path entirely (only per-spoke tokens then authenticate).
+	bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	viaSpokeToken := validateSpokeToken(payload.HiveID, bearer)
+	viaBootstrap := s.hubSecret != "" && secureCompareHub(bearer, s.hubSecret)
+	if s.hubSecret != "" && !viaSpokeToken && !viaBootstrap {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	if payload.Org != "" && !isValidName(payload.Org) {
@@ -741,6 +753,23 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		LatestSHA:  latestSHA,
 	}
 
+	// Bootstrap issuance (F4): a hive that authenticated with the bootstrap
+	// hub_secret and has no per-spoke token yet gets one issued, delivered
+	// once in this response. The hub stores only the token's SHA-256; the
+	// spoke persists the plaintext (see sendHeartbeat) and uses it for all
+	// subsequent beats. A hub_secret beat for a hive that ALREADY has a token
+	// gets normal service but is never shown the token again.
+	if viaBootstrap && !viaSpokeToken && !hasSpokeToken(payload.HiveID) {
+		if tok, err := issueSpokeToken(payload.HiveID); err != nil {
+			s.logger.Warn("heartbeat: failed to issue per-spoke token",
+				"hive_id", payload.HiveID, "error", err)
+		} else {
+			resp.SpokeToken = tok
+			s.logger.Info("heartbeat: issued per-spoke token (bootstrap)",
+				"hive_id", payload.HiveID)
+		}
+	}
+
 	if entry.IsPublic != payload.IsPublic {
 		resp.IsPublic = &entry.IsPublic
 	}
@@ -860,13 +889,24 @@ func (s *HubServer) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 
-	if ghCfg := s.consumePendingGitHubAppConfig(payload.HiveID); ghCfg != nil {
-		resp.GitHubAppConfig = ghCfg
-		s.logger.Info("heartbeat: delivering github app config to spoke",
-			"hive_id", payload.HiveID,
-			"app_id", ghCfg.AppID,
-			"installation_id", ghCfg.InstallationID,
-		)
+	// SECURITY (F4): key material (the GitHub App private key) is delivered
+	// ONLY to a request authenticated with the hive's per-spoke token — never
+	// to one authenticated with the bootstrap hub_secret alone, which is
+	// broadly shared across every registered spoke. Withholding (rather than
+	// draining) keeps the config queued so a later token-authenticated beat
+	// still receives it.
+	if viaSpokeToken {
+		if ghCfg := s.consumePendingGitHubAppConfig(payload.HiveID); ghCfg != nil {
+			resp.GitHubAppConfig = ghCfg
+			s.logger.Info("heartbeat: delivering github app config to spoke",
+				"hive_id", payload.HiveID,
+				"app_id", ghCfg.AppID,
+				"installation_id", ghCfg.InstallationID,
+			)
+		}
+	} else if s.hasPendingGitHubAppConfig(payload.HiveID) {
+		s.logger.Warn("heartbeat: withholding github app config — per-spoke token required",
+			"hive_id", payload.HiveID)
 	}
 
 	s.hubBannersMu.RLock()
@@ -888,6 +928,15 @@ func (s *HubServer) storePendingGitHubAppConfig(hiveID string, cfg *HeartbeatGit
 	s.pendingGitHubAppConfigsMu.Lock()
 	defer s.pendingGitHubAppConfigsMu.Unlock()
 	s.pendingGitHubAppConfigs[hiveID] = cfg
+}
+
+// hasPendingGitHubAppConfig reports whether key material is queued for
+// hiveID, without draining it.
+func (s *HubServer) hasPendingGitHubAppConfig(hiveID string) bool {
+	s.pendingGitHubAppConfigsMu.Lock()
+	defer s.pendingGitHubAppConfigsMu.Unlock()
+	_, ok := s.pendingGitHubAppConfigs[hiveID]
+	return ok
 }
 
 func (s *HubServer) consumePendingGitHubAppConfig(hiveID string) *HeartbeatGitHubAppConfig {
@@ -940,13 +989,8 @@ func (s *HubServer) handleLeaderboard(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HubServer) handleTaskStatus(w http.ResponseWriter, r *http.Request) {
-	if s.hubSecret != "" {
-		auth := r.Header.Get("Authorization")
-		if !strings.HasPrefix(auth, "Bearer ") || !secureCompareHub(strings.TrimPrefix(auth, "Bearer "), s.hubSecret) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-	}
+	// Auth happens after the payload is parsed: like handleHeartbeat (F4),
+	// the per-spoke token check needs the claimed hive_id.
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxPayloadBytes))
 	if err != nil {
@@ -965,6 +1009,16 @@ func (s *HubServer) handleTaskStatus(w http.ResponseWriter, r *http.Request) {
 	payload.HiveID = sanitizeHeartbeatField(payload.HiveID)
 	if payload.HiveID == "" {
 		http.Error(w, "invalid payload", http.StatusBadRequest)
+		return
+	}
+
+	// F4: accept the hive's per-spoke token (steady state) or the bootstrap
+	// hub_secret (un-upgraded spokes); task status carries no key material.
+	bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	viaSpokeToken := validateSpokeToken(payload.HiveID, bearer)
+	viaBootstrap := s.hubSecret != "" && secureCompareHub(bearer, s.hubSecret)
+	if s.hubSecret != "" && !viaSpokeToken && !viaBootstrap {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	for i, lb := range payload.Leaderboard {
@@ -1118,8 +1172,10 @@ func (s *HubServer) removeRegistryEntry(id, by string) {
 }
 
 func (s *HubServer) handleRegistryDelete(w http.ResponseWriter, r *http.Request) {
-	cookie, err := r.Cookie("hive_hub_user")
-	if err != nil || cookie.Value != hubAdminUsername {
+	// Admin check goes through the signed session cookie (F4): a forged
+	// unsigned hive_hub_user cookie no longer passes.
+	username := s.getAuthUser(r)
+	if username != hubAdminUsername {
 		http.Error(w, "admin access required", http.StatusForbidden)
 		return
 	}
@@ -1136,7 +1192,7 @@ func (s *HubServer) handleRegistryDelete(w http.ResponseWriter, r *http.Request)
 	s.mu.Unlock()
 	if removed {
 		s.requestSave()
-		s.logger.Info("audit: admin removed registry entry", "id", id, "admin", cookie.Value)
+		s.logger.Info("audit: admin removed registry entry", "id", id, "admin", username)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"removed": removed, "id": id})
@@ -1150,10 +1206,11 @@ func (s *HubServer) handleHubVersion(w http.ResponseWriter, r *http.Request) {
 		"latest_shas":   getLatestSHAs(),
 		"upgrade_state": s.hubUpgradeState(),
 	}
-	cookie, _ := r.Cookie("hive_hub_user")
-	if cookie != nil && cookie.Value == hubAdminUsername {
-		resp["hub_secret"] = s.hubSecret
-	}
+	// SECURITY (F4): hub_secret is NEVER disclosed over the API — not even to
+	// the admin. It previously rode this response to any admin session, which
+	// (with the unsigned-cookie forgery) meant anyone could harvest it and
+	// impersonate every registered spoke. Operators read it from their own
+	// config/env; no internal consumer fetched it from here.
 	data, _ := json.Marshal(resp)
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(data)

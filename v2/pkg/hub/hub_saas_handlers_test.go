@@ -123,7 +123,7 @@ func TestHandleAuthUserEmptyCookie(t *testing.T) {
 	srv.mux.HandleFunc("GET /auth-user-empty", srv.handleAuthUser)
 
 	req := httptest.NewRequest("GET", "/auth-user-empty", nil)
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: ""})
+	req.AddCookie(sessionCookieForTest(""))
 	w := httptest.NewRecorder()
 	srv.mux.ServeHTTP(w, req)
 
@@ -140,7 +140,7 @@ func TestHandleAuthUserUnknownUser(t *testing.T) {
 	srv.mux.HandleFunc("GET /auth-user-unknown", srv.handleAuthUser)
 
 	req := httptest.NewRequest("GET", "/auth-user-unknown", nil)
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: "nonexistent-user-xyz"})
+	req.AddCookie(sessionCookieForTest("nonexistent-user-xyz"))
 	w := httptest.NewRecorder()
 	srv.mux.ServeHTTP(w, req)
 
@@ -446,7 +446,7 @@ func TestHandleCreateHiveValidation(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			req := httptest.NewRequest("POST", "/create", strings.NewReader(tt.body))
 			req.Header.Set("Content-Type", "application/json")
-			req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: hubAdminUsername})
+			req.AddCookie(sessionCookieForTest(hubAdminUsername))
 			w := httptest.NewRecorder()
 			srv.handleCreateHive(w, req)
 			// Either 401 (loadSaaSUser returns nil on macOS) or the expected validation error
@@ -492,7 +492,7 @@ func TestHandleUserTokenOtherUserForbidden(t *testing.T) {
 	body := `{"hive_id":"h1","username":"otheruser"}`
 	req := httptest.NewRequest("POST", "/user-token-test", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: "regularuser"})
+	req.AddCookie(sessionCookieForTest("regularuser"))
 	w := httptest.NewRecorder()
 	srv.handleUserToken(w, req)
 
@@ -510,7 +510,7 @@ func TestHandleUserTokenUserNotFound(t *testing.T) {
 	body := `{"hive_id":"h1","username":"nonexistent-xyz"}`
 	req := httptest.NewRequest("POST", "/user-token-test", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: "nonexistent-xyz"})
+	req.AddCookie(sessionCookieForTest("nonexistent-xyz"))
 	w := httptest.NewRecorder()
 	srv.handleUserToken(w, req)
 
@@ -525,7 +525,7 @@ func TestHandleProxyHiveConfigNotInRegistry(t *testing.T) {
 	srv.hubSecret = ""
 
 	req := httptest.NewRequest("GET", "/proxy-config-test", nil)
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: hubAdminUsername})
+	req.AddCookie(sessionCookieForTest(hubAdminUsername))
 	w := httptest.NewRecorder()
 	srv.handleProxyHiveConfig(w, req)
 
@@ -585,7 +585,7 @@ func TestHandleMyHivesWithRegistryHives(t *testing.T) {
 	srv.mu.Unlock()
 
 	req := httptest.NewRequest("GET", "/my-hives-test", nil)
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: hubAdminUsername})
+	req.AddCookie(sessionCookieForTest(hubAdminUsername))
 	w := httptest.NewRecorder()
 	srv.handleMyHives(w, req)
 
@@ -626,7 +626,7 @@ func TestHandleSaaSAuthCheckWithUserNoAccess(t *testing.T) {
 	srv.hubSecret = ""
 
 	req := httptest.NewRequest("GET", "/api/saas/auth-check?hive=test-hive", nil)
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: "someuser"})
+	req.AddCookie(sessionCookieForTest("someuser"))
 	w := httptest.NewRecorder()
 	srv.mux.ServeHTTP(w, req)
 
@@ -699,11 +699,12 @@ func TestHandleDashboardNoCookieRedirects(t *testing.T) {
 }
 
 func TestHandleDashboardWithCookieReturnsDashboard(t *testing.T) {
+	t.Setenv("HIVE_HUB_SESSION_KEY", testSessionKey) // sign+verify without /data
 	srv := NewHubServer(0, slog.Default(), "test", "v2")
 	srv.hubSecret = ""
 
 	req := httptest.NewRequest("GET", "/dashboard", nil)
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: "testuser"})
+	req.AddCookie(sessionCookieForTest("testuser"))
 	w := httptest.NewRecorder()
 	srv.mux.ServeHTTP(w, req)
 
@@ -726,7 +727,7 @@ func TestRequireAuthBlockedUser(t *testing.T) {
 	})
 
 	req := httptest.NewRequest("GET", "/test", nil)
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: "blocked-user-xyz"})
+	req.AddCookie(sessionCookieForTest("blocked-user-xyz"))
 	w := httptest.NewRecorder()
 	handler(w, req)
 

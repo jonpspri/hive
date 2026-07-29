@@ -32,7 +32,7 @@ func reqWithUser(method, target, body, username string) *http.Request {
 	} else {
 		r = httptest.NewRequest(method, target, nil)
 	}
-	r.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: username})
+	r.AddCookie(sessionCookieForTest(username))
 	return r
 }
 

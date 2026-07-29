@@ -1048,10 +1048,11 @@ func TestHandleHeartbeatTriggersRegistrySave(t *testing.T) {
 // ============================================================
 
 func TestHandleDashboardRegularBrowserWithCookie(t *testing.T) {
+	t.Setenv("HIVE_HUB_SESSION_KEY", testSessionKey) // sign+verify without /data
 	srv := NewHubServer(0, slog.Default(), "test", "v2")
 
 	req := httptest.NewRequest("GET", "/dashboard", nil)
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: "user123"})
+	req.AddCookie(sessionCookieForTest("user123"))
 	req.Header.Set("User-Agent", "Mozilla/5.0")
 	w := httptest.NewRecorder()
 	srv.mux.ServeHTTP(w, req)

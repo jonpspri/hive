@@ -24,7 +24,7 @@ func newORHub() *HubServer {
 
 // withCookieUser sets the hive_hub_user cookie to a user that exists on disk.
 func withCookieUser(req *http.Request, username string) {
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: username})
+	req.AddCookie(sessionCookieForTest(username))
 }
 
 func TestPendingGatewayLifecycle(t *testing.T) {

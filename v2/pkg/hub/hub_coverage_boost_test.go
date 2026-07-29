@@ -797,7 +797,9 @@ func TestHandleTaskStatusNoAuth(t *testing.T) {
 	srv := NewHubServer(0, slog.Default(), "test", "v2")
 	srv.hubSecret = "secret"
 
-	req := httptest.NewRequest("POST", "/api/task-status", strings.NewReader("{}"))
+	// Well-formed payload (auth is checked after parsing — F4) with no
+	// credentials must be rejected.
+	req := httptest.NewRequest("POST", "/api/task-status", strings.NewReader(`{"hive_id":"h1"}`))
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	srv.mux.ServeHTTP(w, req)
@@ -901,6 +903,11 @@ func TestHandleRegistryDeleteNoAdmin(t *testing.T) {
 }
 
 func TestHandleRegistryDeleteAsAdmin(t *testing.T) {
+	// The admin check now goes through the SIGNED session cookie (F4), which
+	// requires a real signing key and an on-disk SaaS user record.
+	cleanup := helperSetupTempDirs(t)
+	defer cleanup()
+	saveSaaSUser(&SaaSUser{GitHubUsername: hubAdminUsername, Hives: map[string]string{}})
 	srv := NewHubServer(0, slog.Default(), "test", "v2")
 	srv.mu.Lock()
 	srv.registry.Hives = []RegistryEntry{
@@ -912,7 +919,7 @@ func TestHandleRegistryDeleteAsAdmin(t *testing.T) {
 	mux.HandleFunc("DELETE /api/hub/registry/{id}", srv.handleRegistryDelete)
 
 	req := httptest.NewRequest("DELETE", "/api/hub/registry/delete-me", nil)
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: hubAdminUsername})
+	req.AddCookie(sessionCookieForTest(hubAdminUsername))
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -928,13 +935,16 @@ func TestHandleRegistryDeleteAsAdmin(t *testing.T) {
 }
 
 func TestHandleRegistryDeleteNotFound(t *testing.T) {
+	cleanup := helperSetupTempDirs(t)
+	defer cleanup()
+	saveSaaSUser(&SaaSUser{GitHubUsername: hubAdminUsername, Hives: map[string]string{}})
 	srv := NewHubServer(0, slog.Default(), "test", "v2")
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("DELETE /api/hub/registry/{id}", srv.handleRegistryDelete)
 
 	req := httptest.NewRequest("DELETE", "/api/hub/registry/nonexistent", nil)
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: hubAdminUsername})
+	req.AddCookie(sessionCookieForTest(hubAdminUsername))
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, req)
 
@@ -951,7 +961,7 @@ func TestHandleHubVersionAsAdmin(t *testing.T) {
 	srv := NewHubServer(0, slog.Default(), "admin-hash", "v2")
 
 	req := httptest.NewRequest("GET", "/api/hub/version", nil)
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: hubAdminUsername})
+	req.AddCookie(sessionCookieForTest(hubAdminUsername))
 	w := httptest.NewRecorder()
 	srv.mux.ServeHTTP(w, req)
 
@@ -962,8 +972,10 @@ func TestHandleHubVersionAsAdmin(t *testing.T) {
 	if !strings.Contains(body, "admin-hash") {
 		t.Error("should contain git hash")
 	}
-	if !strings.Contains(body, "hub_secret") {
-		t.Error("admin should see hub_secret")
+	// F4: hub_secret is never disclosed over the API — not even to a
+	// signed-in admin.
+	if strings.Contains(body, "hub_secret") {
+		t.Error("version response must NOT contain hub_secret (F4)")
 	}
 }
 
@@ -1495,7 +1507,7 @@ func TestRequireAdminNonAdmin(t *testing.T) {
 
 	// Regular user cookie
 	req := httptest.NewRequest("GET", "/test", nil)
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: "regularuser"})
+	req.AddCookie(sessionCookieForTest("regularuser"))
 	w := httptest.NewRecorder()
 	handler(w, req)
 

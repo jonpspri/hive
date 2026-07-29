@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -237,10 +238,11 @@ func isTrustedOrigin(raw string) bool {
 }
 
 func (s *HubServer) getAuthUser(r *http.Request) string {
-	cookie, err := r.Cookie("hive_hub_user")
-	if err == nil && cookie.Value != "" {
-		if loadSaaSUser(cookie.Value) != nil {
-			return cookie.Value
+	// The session cookie is HMAC-signed (session.go): verification rejects
+	// unsigned/forged/tampered values before any username is trusted.
+	if username := sessionUserFromRequest(r); username != "" {
+		if loadSaaSUser(username) != nil {
+			return username
 		}
 	}
 
@@ -2170,12 +2172,19 @@ func (s *HubServer) handleUpgradeHive(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(`{"status":"upgrading"}`))
 }
 
+// branchTagDisallowed is every character run OUTSIDE the Docker-tag-safe
+// allowlist [A-Za-z0-9._-].
+var branchTagDisallowed = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+
 // branchToTag converts a git branch name into a valid Docker image tag.
-// Branch names may contain '/' (e.g. feat/x) which is illegal in a tag; the
-// docker.yml build sanitizes the same way (feat/x -> feat-x-latest), so the
-// hub must match to find the image.
+// SECURITY (3.4): sanitize with an allowlist charset — any run of characters
+// outside [A-Za-z0-9._-] collapses to a single '-', not just '/'. The tag
+// flows through heartbeatSwitchTag and SwitchToTag into the spoke's K8s image
+// patch, so an admin-supplied branch name must never become an arbitrary
+// image reference. The docker.yml build sanitizes '/' the same way
+// (feat/x becomes feat-x-latest), which this still matches.
 func branchToTag(branch string) string {
-	return strings.ReplaceAll(branch, "/", "-")
+	return branchTagDisallowed.ReplaceAllString(branch, "-")
 }
 
 func (s *HubServer) handleSwitchBranch(w http.ResponseWriter, r *http.Request) {
@@ -4739,8 +4748,9 @@ func (s *HubServer) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(ogFallbackHTML))
 		return
 	}
-	cookie, err := r.Cookie("hive_hub_user")
-	if err != nil || cookie.Value == "" {
+	// Verify the signed session cookie (F4) — mere presence of an unsigned
+	// hive_hub_user cookie must not serve the authenticated dashboard.
+	if sessionUserFromRequest(r) == "" {
 		http.Redirect(w, r, "/login", http.StatusTemporaryRedirect)
 		return
 	}

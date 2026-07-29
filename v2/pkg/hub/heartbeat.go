@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -367,8 +369,11 @@ func sendHeartbeat(ctx context.Context, hubURL string, collect StatusCollector, 
 		return nil
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if secret := os.Getenv("HIVE_HUB_SECRET"); secret != "" {
-		req.Header.Set("Authorization", "Bearer "+secret)
+	// F4: prefer the per-spoke token issued by the hub at bootstrap; fall
+	// back to HIVE_HUB_SECRET (bootstrap/registration) only when no token
+	// has been issued/persisted yet.
+	if token := spokeAuthToken(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
 	resp, err := http.DefaultClient.Do(req)
@@ -403,9 +408,50 @@ func sendHeartbeat(ctx context.Context, hubURL string, collect StatusCollector, 
 				"installation_id", hbResp.GitHubAppConfig.InstallationID,
 			)
 		}
+		if hbResp.SpokeToken != "" {
+			// F4: the hub issued our per-spoke credential on this bootstrap
+			// beat — persist it so subsequent beats use it instead of the
+			// shared bootstrap secret.
+			persistSpokeToken(hbResp.SpokeToken, logger)
+		}
 		return &hbResp
 	}
 	return nil
+}
+
+// spokeTokenPath is where the spoke persists the per-spoke heartbeat token
+// the hub issued at bootstrap (F4). A var so tests can point it at a temp
+// dir.
+var spokeTokenPath = "/data/hub-spoke.token"
+
+// spokeAuthToken returns the credential this spoke presents to the hub: the
+// persisted per-spoke token when one exists, otherwise the bootstrap
+// HIVE_HUB_SECRET (which the hub accepts for registration/initial beats and
+// upgrades to a per-spoke token in the response).
+func spokeAuthToken() string {
+	if data, err := os.ReadFile(spokeTokenPath); err == nil {
+		if tok := strings.TrimSpace(string(data)); tok != "" {
+			return tok
+		}
+	}
+	return os.Getenv("HIVE_HUB_SECRET")
+}
+
+// persistSpokeToken stores a hub-issued per-spoke token (0600 — it is a
+// bearer credential). The plaintext is never logged.
+func persistSpokeToken(token string, logger *slog.Logger) {
+	if token == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(spokeTokenPath), 0o755); err != nil {
+		logger.Warn("hub spoke token: cannot create dir", "error", err)
+		return
+	}
+	if err := os.WriteFile(spokeTokenPath, []byte(token), 0o600); err != nil {
+		logger.Warn("hub spoke token: persist failed", "error", err)
+		return
+	}
+	logger.Info("hub issued per-spoke heartbeat token; persisted for future beats")
 }
 
 // SendUpgradingHeartbeat sends a final heartbeat to the hub indicating this
@@ -433,8 +479,8 @@ func SendUpgradingHeartbeat(hubURL string, collect StatusCollector, targetSHA st
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if secret := os.Getenv("HIVE_HUB_SECRET"); secret != "" {
-		req.Header.Set("Authorization", "Bearer "+secret)
+	if token := spokeAuthToken(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
 	resp, err := http.DefaultClient.Do(req)
@@ -555,6 +601,12 @@ type HeartbeatResponse struct {
 	// nil means "nothing to deliver". The hub sends it once (drained on delivery)
 	// rather than every beat, since it carries a secret key value.
 	PendingGateway *HeartbeatGatewayConfig `json:"pending_gateway,omitempty"`
+	// SpokeToken is the per-spoke heartbeat credential issued by the hub on
+	// this hive's bootstrap (hub_secret-authenticated) heartbeat (F4). It is
+	// sent exactly once, at issuance; the spoke persists it to
+	// spokeTokenPath and uses it as its heartbeat Bearer token from then on.
+	// The hub stores only the token's SHA-256.
+	SpokeToken string `json:"spoke_token,omitempty"`
 }
 
 // HubBanner is a message from the hub admin displayed on spoke dashboards.
@@ -634,8 +686,8 @@ func StartTaskStatusPush(ctx context.Context, hubURL string, collect TaskStatusC
 				continue
 			}
 			req.Header.Set("Content-Type", "application/json")
-			if secret := os.Getenv("HIVE_HUB_SECRET"); secret != "" {
-				req.Header.Set("Authorization", "Bearer "+secret)
+			if token := spokeAuthToken(); token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
 			}
 			resp, err := http.DefaultClient.Do(req)
 			cancel()

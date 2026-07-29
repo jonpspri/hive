@@ -26,12 +26,16 @@ func helperSetupTempDirs(t *testing.T) func() {
 	oldHMAC := hmacKeyPath
 	oldProv := provisionRequestsDir
 	oldAutoUpgrade := hubAutoUpgradePath
+	oldSpokeTokens := spokeTokensPath
+	oldSpokeToken := spokeTokenPath
 
 	saasUsersDir = filepath.Join(dir, "users")
 	saasHivesDir = filepath.Join(dir, "hives")
 	hmacKeyPath = filepath.Join(dir, "hmac.key")
 	provisionRequestsDir = filepath.Join(dir, "provision-requests")
 	hubAutoUpgradePath = filepath.Join(dir, "hub-auto-upgrade")
+	spokeTokensPath = filepath.Join(dir, "spoke_tokens.json")
+	spokeTokenPath = filepath.Join(dir, "hub-spoke.token")
 
 	os.MkdirAll(saasUsersDir, 0o755)
 	os.MkdirAll(saasHivesDir, 0o755)
@@ -44,6 +48,8 @@ func helperSetupTempDirs(t *testing.T) func() {
 		hmacKeyPath = oldHMAC
 		provisionRequestsDir = oldProv
 		hubAutoUpgradePath = oldAutoUpgrade
+		spokeTokensPath = oldSpokeTokens
+		spokeTokenPath = oldSpokeToken
 	}
 }
 

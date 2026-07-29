@@ -162,7 +162,7 @@ func TestHandleAuthUserAndLogout(t *testing.T) {
 	mkUser(t, "octocat")
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/auth/user", nil)
-	req.AddCookie(&http.Cookie{Name: "hive_hub_user", Value: "octocat"})
+	req.AddCookie(sessionCookieForTest("octocat"))
 	s.handleAuthUser(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Errorf("auth user status = %d, want 200", rec.Code)

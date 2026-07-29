@@ -119,6 +119,46 @@ app.get('/api-docs', (_req, res) => {
 
 app.use('/api', apiProxy);
 
+// SECURITY (F4 / v3 §3.3): the hub session cookie is HMAC-SHA256-signed by
+// the hub (v2/pkg/hub/session.go) as base64url(payload).base64url(sig). The
+// hosted /terminal gate must VERIFY that signature — checking mere cookie
+// presence let `Cookie: hive_hub_user=x` open a writable terminal into the
+// credential-holding container. The proxy shares the signing key with the
+// hub via HIVE_HUB_SESSION_KEY (both sides derive SHA-256 of the value as
+// the HMAC key). FAIL CLOSED: when the key is not configured, hosted
+// terminal access is denied outright — an unverifiable cookie is not auth.
+const HUB_SESSION_KEY = process.env.HIVE_HUB_SESSION_KEY || '';
+const HUB_SESSION_VERSION = 'hive-hub-session-v1';
+
+function b64urlDecode(s) {
+  return Buffer.from(String(s).replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+}
+
+function validHubSessionCookie(cookieValue) {
+  if (!HUB_SESSION_KEY) return false; // fail closed: cannot verify, deny
+  const parts = String(cookieValue || '').split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return false;
+  const key = crypto.createHash('sha256').update(HUB_SESSION_KEY).digest();
+  const expected = crypto.createHmac('sha256', key).update(parts[0]).digest();
+  let supplied;
+  try {
+    supplied = b64urlDecode(parts[1]);
+  } catch {
+    return false;
+  }
+  if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) {
+    return false;
+  }
+  try {
+    const claims = JSON.parse(b64urlDecode(parts[0]).toString('utf8'));
+    if (claims.v !== HUB_SESSION_VERSION || !claims.u) return false;
+    if (typeof claims.exp === 'number' && Date.now() / 1000 > claims.exp) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const ttydProxy = createProxyMiddleware({
   target: TTYD_URL,
   changeOrigin: true,
@@ -142,8 +182,7 @@ app.use('/terminal', (req, res, next) => {
       if (k) acc[k] = v.join('=');
       return acc;
     }, {});
-    const user = cookies['hive_hub_user'];
-    if (!user) {
+    if (!validHubSessionCookie(cookies['hive_hub_user'])) {
       if (req.headers.upgrade === 'websocket') {
         req.socket.destroy();
         return;
@@ -227,7 +266,7 @@ server.on('upgrade', (req, socket, head) => {
         if (k) acc[k] = v.join('=');
         return acc;
       }, {});
-      if (!cookies['hive_hub_user']) {
+      if (!validHubSessionCookie(cookies['hive_hub_user'])) {
         socket.destroy();
         return;
       }
