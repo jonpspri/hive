@@ -3350,6 +3350,15 @@ func initAgentConfigDrivenSystems(cfg *config.Config) {
 	// keeps behavior unchanged. Always call so a reload that CLEARS the block
 	// restores defaults.
 	classify.SetTierKeywords(cfg.Classifier.SimpleKeywords, cfg.Classifier.ComplexSignals)
+	// Lane-prefix routing authorization (F7 / v3 §3.5): only the dashboard
+	// authorized users and the hive's own AI author may steer an issue into a
+	// chosen agent lane via a "[lane]" title prefix. Always call so a reload
+	// that clears the allowlist fails closed.
+	prefixAuthors := append([]string(nil), cfg.Dashboard.AuthorizedUsers...)
+	if cfg.Project.AIAuthor != "" {
+		prefixAuthors = append(prefixAuthors, cfg.Project.AIAuthor)
+	}
+	classify.SetLanePrefixAuthors(prefixAuthors)
 	if len(detectKeywords) > 0 {
 		tokens.SetDetectKeywords(detectKeywords)
 	}

@@ -375,9 +375,15 @@ var htmlTagPattern = regexp.MustCompile(`<[^>]*>`)
 
 // sanitizeString strips HTML tags and env var placeholders from user input
 // to prevent stored XSS and environment variable injection on config reload.
+// It also neutralizes shell metacharacters (F7 / v3 §3.5): sanitized values
+// are later embedded in agent prompts and config-derived commands, so command
+// separators and substitutions must not survive intact. Escaping (rather than
+// deleting) preserves legitimate content — e.g. code snippets in issue text —
+// while defusing execution, and keeps the transform deterministic.
 func sanitizeString(s string) string {
 	s = strings.TrimSpace(htmlTagPattern.ReplaceAllString(s, ""))
 	s = envVarEscapePattern.ReplaceAllString(s, "")
+	s = shellMetaPattern.ReplaceAllStringFunc(s, func(m string) string { return `\` + m })
 	return s
 }
 
@@ -393,6 +399,10 @@ func stringField(m map[string]interface{}, key string) string {
 }
 
 var envVarEscapePattern = regexp.MustCompile(`\$\{[^}]*\}`)
+
+// shellMetaPattern matches the shell metacharacters sanitizeString escapes:
+// command separators (; |) and command substitutions (backticks, $( )).
+var shellMetaPattern = regexp.MustCompile(`\$\(|[;|` + "`" + `]`)
 
 var tokenRedactor = regexp.MustCompile(`(ghp_|gho_|ghs_|ghu_|ghr_|github_pat_)[A-Za-z0-9_]{10,}`)
 

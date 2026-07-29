@@ -210,6 +210,10 @@ func TestClassify_OutreachLane(t *testing.T) {
 }
 
 func TestClassify_TitlePrefixRoutesToLane(t *testing.T) {
+	// Prefix routing is honored only for authorized authors (F7 / v3 §3.5).
+	SetLanePrefixAuthors([]string{"hive-bot"})
+	defer SetLanePrefixAuthors(nil)
+
 	cases := []struct {
 		title    string
 		wantLane Lane
@@ -223,7 +227,7 @@ func TestClassify_TitlePrefixRoutesToLane(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.title, func(t *testing.T) {
-			got := Classify(makeIssue(tc.title))
+			got := Classify(github.Issue{Title: tc.title, Author: "hive-bot"})
 			if got.Lane != tc.wantLane {
 				t.Errorf("title %q: want %v, got %v", tc.title, tc.wantLane, got.Lane)
 			}
@@ -255,7 +259,10 @@ func TestClassify_LabelRoutesToLane(t *testing.T) {
 
 func TestClassify_PrefixBeatsKeywordMismatch(t *testing.T) {
 	// Title has [quality] prefix but no quality keywords — prefix should win
-	issue := makeIssue("[quality] Build scripts lack test parity with bluefin main")
+	// (for an authorized author; see TestLanePrefix_* for the gating).
+	SetLanePrefixAuthors([]string{"hive-bot"})
+	defer SetLanePrefixAuthors(nil)
+	issue := github.Issue{Title: "[quality] Build scripts lack test parity with bluefin main", Author: "hive-bot"}
 	got := Classify(issue)
 	if got.Lane != LaneQuality {
 		t.Errorf("want LaneQuality (prefix routing), got %v", got.Lane)
