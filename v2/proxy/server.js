@@ -12,19 +12,55 @@ const GO_API_PORT = parseInt(process.env.HIVE_API_PORT || '3002', 10);
 const GO_API_URL = process.env.HIVE_API_URL || `http://127.0.0.1:${GO_API_PORT}`;
 const TTYD_PORT = parseInt(process.env.HIVE_TTYD_PORT || '7681', 10);
 const TTYD_URL = `http://127.0.0.1:${TTYD_PORT}`;
-const DASHBOARD_TOKEN = process.env.HIVE_DASHBOARD_TOKEN || '';
+// SECURITY (V3 F10): the token may also be supplied as a mounted file
+// (Kubernetes secret volume / Docker secret) via HIVE_DASHBOARD_TOKEN_FILE;
+// the env var wins when both are set. The shipped entrypoint resolves this
+// before launch, so this is only a fallback for standalone runs.
+function resolveDashboardToken() {
+  if (process.env.HIVE_DASHBOARD_TOKEN) return process.env.HIVE_DASHBOARD_TOKEN;
+  const file = process.env.HIVE_DASHBOARD_TOKEN_FILE;
+  if (file) {
+    try { return fs.readFileSync(file, 'utf8').trim(); } catch { /* fall through to fail-closed */ }
+  }
+  return '';
+}
+const DASHBOARD_TOKEN = resolveDashboardToken();
 const STATIC_DIR = process.env.HIVE_STATIC_DIR || path.join(__dirname, 'public');
 
-if (!DASHBOARD_TOKEN && process.env.NODE_ENV === 'production') {
-  console.error('[SECURITY] HIVE_DASHBOARD_TOKEN is not set — all mutations are unauthenticated!');
+// SECURITY (V3 §3.1): fail closed. With no token, requireAuth below used to
+// be a silent no-op — every mutation on this port (published on all
+// interfaces in the shipped compose) was unauthenticated — and the old guard
+// only fired under NODE_ENV=production, which nothing in the shipped config
+// sets. The shipped entrypoint auto-generates and persists a token, so a
+// missing token here means the proxy was started outside the supported
+// deployment path: refuse to serve rather than run unauthenticated.
+if (!DASHBOARD_TOKEN) {
+  console.error('[SECURITY] HIVE_DASHBOARD_TOKEN is not set — refusing to start with all mutations unauthenticated.');
+  console.error('[SECURITY] Set HIVE_DASHBOARD_TOKEN (or HIVE_DASHBOARD_TOKEN_FILE), or start via the shipped entrypoint, which auto-generates and persists a token.');
   process.exit(1);
+}
+
+// SECURITY (V3 §3.2): ttyd's basic-auth credential is a RANDOM PER-BOOT
+// value the entrypoint writes 0600 to this file — never the dashboard token
+// (which must not appear on ttyd's world-readable /proc argv) and never
+// durable. The proxy injects it as Basic auth when forwarding /terminal, so
+// the operator UX (dashboard token via ?token= / cookie) is unchanged while
+// the ttyd argv carries only a throwaway loopback credential.
+let ttydAuthHeader = '';
+if (process.env.HIVE_TTYD_CREDENTIAL_FILE) {
+  try {
+    const cred = fs.readFileSync(process.env.HIVE_TTYD_CREDENTIAL_FILE, 'utf8').trim();
+    if (cred) ttydAuthHeader = 'Basic ' + Buffer.from(cred).toString('base64');
+  } catch { /* ttyd runs unauthenticated on loopback; proxy gate still applies */ }
 }
 
 const app = express();
 app.disable('x-powered-by');
 
 function requireAuth(req, res, next) {
-  if (!DASHBOARD_TOKEN) return next();
+  // Unreachable: the startup guard above refuses to run without a token.
+  // Fail closed (500), never silently allow, if that invariant is broken.
+  if (!DASHBOARD_TOKEN) return res.status(500).json({ error: 'server misconfigured' });
   const authHeader = req.headers.authorization || '';
   const match = authHeader.match(/^Bearer\s+(.+)$/i);
   if (!match) return res.status(401).json({ error: 'Unauthorized' });
@@ -124,6 +160,15 @@ const ttydProxy = createProxyMiddleware({
   changeOrigin: true,
   pathRewrite: (p) => p.replace(/^\/terminal/, '') || '/',
   on: {
+    // Inject the per-boot ttyd credential (§3.2) on both plain HTTP and the
+    // websocket upgrade so /terminal keeps working through the proxy while
+    // the credential itself stays off the client entirely.
+    proxyReq(proxyReq) {
+      if (ttydAuthHeader) proxyReq.setHeader('Authorization', ttydAuthHeader);
+    },
+    proxyReqWs(proxyReq) {
+      if (ttydAuthHeader) proxyReq.setHeader('Authorization', ttydAuthHeader);
+    },
     error(err, req, res) {
       console.error(`[ttyd-proxy] ${req.method} ${req.url} → ${err.message}`);
       if (res.writeHead) {

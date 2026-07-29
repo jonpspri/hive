@@ -82,7 +82,7 @@ function startProxy() {
         HIVE_PROXY_PORT: String(PROXY_PORT),
         HIVE_API_PORT: String(GO_PORT),
         HIVE_TTYD_PORT: String(TTYD_PORT),
-        HIVE_DASHBOARD_TOKEN: '',
+        HIVE_DASHBOARD_TOKEN: 'test-token',
         HIVE_STATIC_DIR: __dirname,
         NODE_ENV: 'test',
       },

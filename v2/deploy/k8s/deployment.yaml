@@ -48,7 +48,7 @@ spec:
             - "/etc/hive/hive.yaml"
           ports:
             - name: dashboard
-              containerPort: 3002
+              containerPort: 3001
               protocol: TCP
             - name: api
               containerPort: 3002

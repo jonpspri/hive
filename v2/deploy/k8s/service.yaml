@@ -11,7 +11,9 @@ spec:
     app.kubernetes.io/name: hive
   ports:
     - name: dashboard
-      port: 3002
+      # Dashboard = the authenticating Node proxy (:3001). Previously both
+      # ports were declared as 3002 — a duplicate the API server rejects.
+      port: 3001
       targetPort: dashboard
       protocol: TCP
     - name: api

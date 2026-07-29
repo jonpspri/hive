@@ -1,0 +1,39 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: hive
+  namespace: hive
+  labels:
+    app.kubernetes.io/name: hive
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: hive
+  policyTypes:
+    - Ingress
+  ingress:
+    # SECURITY (V3 F10/F2): the internal API (:3002) trusts the
+    # X-Hive-Internal shared-token header injected by the in-pod proxy and
+    # must not be reachable from other pods. Only pods carrying the hive
+    # label (i.e. this pod itself, via its pod IP — loopback traffic is not
+    # subject to NetworkPolicy at all) may reach it. Without this, any pod
+    # in the cluster could speak to :3002 directly.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: hive
+      ports:
+        - name: api
+          port: 3002
+          protocol: TCP
+    # The dashboard port (:3001) is the authenticating Node proxy — it is
+    # the intended entry point (via the Ingress controller), and it enforces
+    # the dashboard token on every mutation, so it stays reachable. Tighten
+    # `from` here to your ingress-nginx namespace if your cluster has a
+    # dedicated one.
+    - ports:
+        - name: dashboard
+          port: 3001
+          protocol: TCP
+    # ttyd (:7681) is loopback-only inside the pod and deliberately has no
+    # ingress rule — nothing off-pod may reach it.

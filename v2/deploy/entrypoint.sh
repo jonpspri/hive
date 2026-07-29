@@ -221,6 +221,9 @@ if [ "$(id -u)" = "0" ]; then
 
   mkdir -p /var/run/hive-metrics && chown dev:node /var/run/hive-metrics 2>/dev/null || true
   mkdir -p /var/run/hive-metrics/agent-tokens && chown dev:node /var/run/hive-metrics/agent-tokens 2>/dev/null || true
+  # Drop dir for the per-boot ttyd credential (§3.2) — dev-owned so agent
+  # UIDs cannot read it, on tmpfs so the throwaway value never persists.
+  mkdir -p /var/run/hive && chown dev:node /var/run/hive 2>/dev/null || true
 
   # Fix permissions on bind-mounted secret files (host may own them as
   # a different UID with mode 600, making them unreadable by dev/UID 1001)
@@ -543,6 +546,48 @@ fi
 
 # ── Non-root setup and process launch (runs as dev) ────────────────────
 
+# ── Secrets: _FILE indirection + fail-closed dashboard token ───────────
+# SECURITY (V3 F10): secrets may be supplied as mounted files instead of
+# environment variables (Kubernetes secret volumes, Docker secrets) via the
+# conventional _FILE indirection. Env wins when both are set.
+if [ -z "${HIVE_GITHUB_TOKEN:-}" ] && [ -n "${HIVE_GITHUB_TOKEN_FILE:-}" ] && [ -f "$HIVE_GITHUB_TOKEN_FILE" ]; then
+  HIVE_GITHUB_TOKEN="$(cat "$HIVE_GITHUB_TOKEN_FILE")"
+  export HIVE_GITHUB_TOKEN
+  echo "[entrypoint] HIVE_GITHUB_TOKEN loaded from $HIVE_GITHUB_TOKEN_FILE"
+fi
+
+# SECURITY (V3 §3.1): the deployment must FAIL CLOSED when
+# HIVE_DASHBOARD_TOKEN is unset — with an empty token the proxy's
+# requireAuth was a no-op and every mutation on :3001 (published on all
+# interfaces) was unauthenticated, and the old fail-closed guard required
+# NODE_ENV=production, which nothing in the shipped config sets. So: when no
+# token is supplied (env or _FILE), generate a strong one, persist it
+# 0600 on the /data volume (dev-owned — agent UIDs cannot read it) so it
+# survives restarts, and print it ONCE to the container log for the
+# operator. An explicitly-set token is used unchanged and never echoed.
+DASHBOARD_TOKEN_FILE="${HIVE_DASHBOARD_TOKEN_FILE:-/data/secrets/dashboard-token}"
+if [ -z "${HIVE_DASHBOARD_TOKEN:-}" ]; then
+  if [ -f "$DASHBOARD_TOKEN_FILE" ] && [ -s "$DASHBOARD_TOKEN_FILE" ]; then
+    HIVE_DASHBOARD_TOKEN="$(cat "$DASHBOARD_TOKEN_FILE")"
+    echo "[entrypoint] HIVE_DASHBOARD_TOKEN loaded from $DASHBOARD_TOKEN_FILE"
+  else
+    HIVE_DASHBOARD_TOKEN="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    mkdir -p "$(dirname "$DASHBOARD_TOKEN_FILE")" 2>/dev/null || true
+    if ! (umask 077; printf '%s' "$HIVE_DASHBOARD_TOKEN" > "$DASHBOARD_TOKEN_FILE") 2>/dev/null; then
+      echo "[entrypoint] ERROR: cannot persist a generated dashboard token to $DASHBOARD_TOKEN_FILE" >&2
+      echo "[entrypoint] Set HIVE_DASHBOARD_TOKEN (or HIVE_DASHBOARD_TOKEN_FILE) explicitly and restart." >&2
+      exit 1
+    fi
+    chmod 600 "$DASHBOARD_TOKEN_FILE" 2>/dev/null || true
+    echo "[entrypoint] SECURITY: HIVE_DASHBOARD_TOKEN was unset — generated a strong token, persisted to $DASHBOARD_TOKEN_FILE"
+    echo "[entrypoint] Dashboard token (printed once; also in the file above): $HIVE_DASHBOARD_TOKEN"
+    echo "[entrypoint] Set HIVE_DASHBOARD_TOKEN explicitly to choose your own token."
+  fi
+  export HIVE_DASHBOARD_TOKEN
+  export HIVE_DASHBOARD_TOKEN_FILE="$DASHBOARD_TOKEN_FILE"
+fi
+
+
 # Ensure vault directories exist
 mkdir -p /data/vaults
 if [ -n "${HIVE_WIKI_GIT_URL:-}" ] && [ ! -d /data/vaults/hive-wiki/.git ]; then
@@ -633,12 +678,35 @@ TTYD_PORT="${HIVE_TTYD_PORT:-7681}"
 # the Node proxy's /terminal route, which authenticates first (cookie on hosted
 # hives, ?token= on self-hosted). It binds to loopback so nothing on the pod
 # network (or a raw nginx stream proxy) can reach it without going through that
-# gate. As defense in depth, ttyd is additionally credentialed when a dashboard
-# token is available.
+# gate. As defense in depth, ttyd is additionally credentialed.
 TTYD_BIND="${HIVE_TTYD_BIND:-127.0.0.1}"
+# SECURITY (V3 §3.2): NEVER put the dashboard token on ttyd's argv —
+# /proc/*/cmdline is readable by every per-agent UID in the container, and
+# agents are prompt-injectable and run arbitrary commands by design, so
+# `-c hive:${HIVE_DASHBOARD_TOKEN}` handed the dashboard token to all of
+# them. ttyd (tsl0922/ttyd) has no credential-file option — `-c user:pass`
+# is the only mechanism — so instead we generate a RANDOM PER-BOOT
+# ttyd-only credential, write it 0600 to a file only the dev user (proxy +
+# ttyd) can read, and the proxy injects it as HTTP Basic auth when
+# forwarding /terminal. The random value still appears on ttyd's argv, but
+# it is a throwaway that protects only the loopback terminal the proxy
+# already gates — it is not the dashboard token and grants nothing else.
+# HIVE_TTYD_CREDENTIAL remains an explicit operator override (unchanged).
 TTYD_CRED="${HIVE_TTYD_CREDENTIAL:-}"
-if [ -z "$TTYD_CRED" ] && [ -n "${HIVE_DASHBOARD_TOKEN:-}" ]; then
-  TTYD_CRED="hive:${HIVE_DASHBOARD_TOKEN}"
+if [ -z "$TTYD_CRED" ]; then
+  TTYD_CRED="hive:$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  TTYD_CRED_FILE="${HIVE_TTYD_CREDENTIAL_FILE:-/var/run/hive/ttyd-credential}"
+  mkdir -p "$(dirname "$TTYD_CRED_FILE")" 2>/dev/null || true
+  if ! (umask 077; printf '%s' "$TTYD_CRED" > "$TTYD_CRED_FILE") 2>/dev/null; then
+    # /var/run not writable (container started directly as non-root) — fall
+    # back to the dev-owned secrets dir on /data. The value is per-boot and
+    # overwritten every start, so persistence here is harmless.
+    TTYD_CRED_FILE="/data/secrets/ttyd-credential"
+    mkdir -p /data/secrets 2>/dev/null || true
+    (umask 077; printf '%s' "$TTYD_CRED" > "$TTYD_CRED_FILE")
+  fi
+  chmod 600 "$TTYD_CRED_FILE" 2>/dev/null || true
+  export HIVE_TTYD_CREDENTIAL_FILE="$TTYD_CRED_FILE"
 fi
 CRED_ARGS="-a"
 if [ -n "$TTYD_CRED" ]; then

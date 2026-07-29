@@ -17,6 +17,23 @@ docker compose up -d
 
 Dashboard at `http://localhost:3001`.
 
+### Dashboard token
+
+Every mutation on the dashboard requires a bearer token — the deployment
+fails closed rather than run unauthenticated:
+
+- **Recommended:** set `export HIVE_DASHBOARD_TOKEN=<a-long-random-string>`
+  before `docker compose up -d` (e.g. `openssl rand -hex 32`).
+- **If unset**, the entrypoint auto-generates a strong token on first boot,
+  persists it to `/data/secrets/dashboard-token` in the `hive-data` volume,
+  and prints it **once** to the container log (`docker compose logs hive`).
+  Reusing the same volume keeps the token stable across restarts.
+
+Paste the token into the dashboard prompt (stored in browser localStorage),
+or pass it as `Authorization: Bearer <token>` to the API. To source secrets
+from mounted files instead of the environment (Docker/Kubernetes secrets),
+use `HIVE_GITHUB_TOKEN_FILE` / `HIVE_DASHBOARD_TOKEN_FILE` — the env var
+wins when both are set.
 To build from source instead of pulling the pre-built image:
 
 ```bash
@@ -107,9 +124,12 @@ spec:
 ```bash
 kubectl apply -f deploy/k8s/deployment.yaml
 kubectl apply -f deploy/k8s/service.yaml
+kubectl apply -f deploy/k8s/networkpolicy.yaml
 ```
 
-The deployment runs a single replica with liveness and readiness probes on `/api/health`. Resource defaults: 500m CPU / 512Mi memory (requests), 2 CPU / 2Gi memory (limits).
+The deployment runs a single replica with liveness and readiness probes on `/api/health`. Resource defaults: 500m CPU / 512Mi memory (requests), 2 CPU / 2Gi memory (limits). The NetworkPolicy restricts the internal API (:3002) to the hive pod itself; the dashboard (:3001) stays reachable through the authenticating proxy.
+
+> **Dashboard token:** if `HIVE_DASHBOARD_TOKEN` is absent from the secret, the entrypoint auto-generates a strong token, persists it to `/data/secrets/dashboard-token` on the PVC, and prints it once to the pod log (`kubectl -n hive logs deploy/hive`). Set it explicitly in the secret to choose your own.
 
 #### 6. Set up Ingress with TLS
 
@@ -155,6 +175,7 @@ kubectl create configmap hive-config -n hive --from-file=hive.yaml=hive.yaml
 kubectl apply -f deploy/k8s/pvc.yaml
 kubectl apply -f deploy/k8s/deployment.yaml
 kubectl apply -f deploy/k8s/service.yaml
+kubectl apply -f deploy/k8s/networkpolicy.yaml
 ```
 
 ### Ports

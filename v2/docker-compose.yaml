@@ -67,6 +67,17 @@ services:
       - WATCHTOWER_CLEANUP=true
       - WATCHTOWER_POLL_INTERVAL=60
       - WATCHTOWER_LABEL_ENABLE=true
+      # SECURITY (V3 §3.7): monitor-only by default. The hive service tracks
+      # the MUTABLE ghcr.io/kubestellar/hive:v2-latest tag — blindly applying
+      # every push to that tag means a poisoned tag or compromised registry
+      # account auto-deploys code into a credential-holding container, with
+      # the host docker.sock mounted right here. Monitor-only logs what WOULD
+      # be updated without pulling. To take updates deliberately: remove
+      # WATCHTOWER_MONITOR_ONLY (or set it to false) after pinning the hive
+      # image to a digest you have reviewed
+      # (image: ghcr.io/kubestellar/hive:v2-latest@sha256:<digest>) and bump
+      # that digest yourself on each release.
+      - WATCHTOWER_MONITOR_ONLY=true
     profiles:
       - auto-update
 
