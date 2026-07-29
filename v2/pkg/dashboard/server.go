@@ -1,22 +1,25 @@
 package dashboard
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io/fs"
-	"log/slog"
-	"net/http"
-	"strings"
-	"sync"
-	"time"
-
 	"github.com/kubestellar/hive/v2/pkg/agent"
 	"github.com/kubestellar/hive/v2/pkg/github"
 	"github.com/kubestellar/hive/v2/pkg/hub"
 	"github.com/kubestellar/hive/v2/pkg/openrouter"
 	"github.com/kubestellar/hive/v2/pkg/planning"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
 )
 
 //go:embed static
@@ -32,17 +35,24 @@ const sessionCookieName = "hive_session"
 const sessionCookieMaxAge = 30 * 24 * 60 * 60 // 30 days
 
 type Server struct {
-	port       int
-	authToken  string
-	statusMu   sync.RWMutex
-	status     *StatusPayload
-	sseClients map[chan []byte]struct{}
-	sseMu      sync.Mutex
-	logger     *slog.Logger
-	mux        *http.ServeMux
-	deps       *Dependencies
-	sidebar    interface{}
-	sidebarMu  sync.RWMutex
+	port      int
+	authToken string
+	// proxySecret is the shared proof (from HIVE_INTERNAL_SECRET, or the
+	// root-only file under /data this process shares with the co-located
+	// proxy) that a request carrying X-Hive-User/X-Hive-Role actually came
+	// through the trusted in-front proxy (F2). Empty means identity headers
+	// are NEVER trusted (fail closed). Loaded lazily in Start(); tests set
+	// it directly.
+	proxySecret string
+	statusMu    sync.RWMutex
+	status      *StatusPayload
+	sseClients  map[chan []byte]struct{}
+	sseMu       sync.Mutex
+	logger      *slog.Logger
+	mux         *http.ServeMux
+	deps        *Dependencies
+	sidebar     interface{}
+	sidebarMu   sync.RWMutex
 
 	// startedAt marks process start, used by /api/livez to bound the
 	// startup-grace window before the first heartbeat has to have succeeded.
@@ -618,6 +628,13 @@ func (s *Server) registerCoreRoutes() {
 }
 
 func (s *Server) Start() error {
+	// Resolve the proxy shared secret here — not in the constructors — so
+	// tests that build a Server directly never touch the env or /data. An
+	// unresolvable secret leaves proxySecret empty and authenticate fails
+	// closed (identity headers are never trusted).
+	if s.proxySecret == "" {
+		s.proxySecret = loadProxySecret(s.logger)
+	}
 	staticContent, err := fs.Sub(staticFS, "static")
 	if err != nil {
 		return fmt.Errorf("loading embedded static files: %w", err)
@@ -651,6 +668,73 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// proxyAuthHeader carries the proof that a request bearing X-Hive-User/
+// X-Hive-Role identity headers actually traversed the trusted co-located
+// proxy (F2) — see authenticate.
+const proxyAuthHeader = "X-Hive-Proxy-Auth"
+
+// loadProxySecret resolves the shared secret that authenticates the in-front
+// proxy to this API (F2). Precedence: the HIVE_INTERNAL_SECRET env var, then
+// a per-install random secret persisted root-only (0600) at
+// $HIVE_INTERNAL_SECRET_FILE (default /data/hive-internal-secret) — the
+// volume the proxy and this process share in the container image, so both
+// sides read the same value with no extra wiring. Returns "" (fail closed:
+// identity headers are then never trusted) when no secret can be resolved.
+func loadProxySecret(logger *slog.Logger) string {
+	if env := strings.TrimSpace(os.Getenv("HIVE_INTERNAL_SECRET")); env != "" {
+		return env
+	}
+	path := os.Getenv("HIVE_INTERNAL_SECRET_FILE")
+	if path == "" {
+		path = "/data/hive-internal-secret"
+	}
+	if existing := readProxySecretFile(path); existing != "" {
+		return existing
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		logger.Warn("proxy secret: cannot generate random secret; identity-header trust disabled (fail closed)", "err", err)
+		return ""
+	}
+	secret := hex.EncodeToString(buf)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			// The proxy won the create race; read the value it is writing
+			// (retry briefly — the file exists a moment before its content
+			// lands).
+			for range 20 {
+				if existing := readProxySecretFile(path); existing != "" {
+					return existing
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+		logger.Warn("proxy secret: cannot persist secret; identity-header trust disabled (fail closed)", "path", path, "err", err)
+		return ""
+	}
+	if _, err := f.WriteString(secret); err != nil {
+		_ = f.Close()
+		logger.Warn("proxy secret: cannot write secret; identity-header trust disabled (fail closed)", "path", path, "err", err)
+		return ""
+	}
+	if err := f.Close(); err != nil {
+		logger.Warn("proxy secret: cannot close secret file; identity-header trust disabled (fail closed)", "path", path, "err", err)
+		return ""
+	}
+	return secret
+}
+
+// readProxySecretFile returns the trimmed secret stored at path, or "" when
+// the file is missing, unreadable, or empty.
+func readProxySecretFile(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 // authenticate resolves the caller's identity and enforces authentication. It
@@ -700,11 +784,24 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 		// valid when a real token is configured.
 		trusted := s.authToken != "" && secureCompare(r.Header.Get("X-Hive-Internal"), s.authToken)
 
-		// Hub-proxied path: nginx injects both headers from the hub's
-		// per-user/per-hive auth-check. Only trust them when this spoke is NOT a
-		// direct-route spoke (see strip above). Requiring both headers prevents
-		// trivial bypass via a single forged header.
-		if !trusted && !directRouteAuthz &&
+		// Identity-header path: a trusted in-front proxy injects X-Hive-User/
+		// X-Hive-Role AFTER its own auth check. But :3002 is reachable WITHOUT
+		// that proxy — the k8s Service exposes it cluster-wide and compose
+		// exposes it to the whole docker network — so the headers alone prove
+		// NOTHING (F2): a forged `X-Hive-Role: owner` reached ~17 privileged
+		// endpoints, including POST /api/kick/{agent} with an arbitrary
+		// 10,000-char prompt. Trust identity headers ONLY when the request also
+		// proves knowledge of the shared proxy secret via X-Hive-Proxy-Auth —
+		// only the co-located proxy (HIVE_INTERNAL_SECRET, or the root-only
+		// file under /data it shares with this process) can mint that proof.
+		// Only trust them when this spoke is NOT a direct-route spoke (see
+		// strip above). Requiring both identity headers prevents trivial
+		// bypass via a single forged header. The s.proxySecret != "" guard is
+		// load-bearing: subtle.ConstantTimeCompare("","") is TRUE, so without
+		// it an absent proof header would authenticate whenever no secret is
+		// configured — fail closed instead.
+		if !trusted && !directRouteAuthz && s.proxySecret != "" &&
+			secureCompare(r.Header.Get(proxyAuthHeader), s.proxySecret) &&
 			r.Header.Get("X-Hive-User") != "" && r.Header.Get("X-Hive-Role") != "" {
 			trusted = true
 		}

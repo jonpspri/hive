@@ -159,21 +159,37 @@ func TestMiddleware_DirectRouteSessionResolvesUser(t *testing.T) {
 }
 
 func TestMiddleware_HubProxiedHeadersStillTrusted(t *testing.T) {
-	// Empty allowlist = hub-proxied hive; nginx-injected headers must still work.
+	// Empty allowlist = hub-proxied hive; headers injected by the trusted
+	// in-front proxy must still work — but ONLY alongside the shared-secret
+	// proof (F2): bare headers are attacker-controlled and rejected.
 	s := newFullServer(t)
 	s.authToken = "shared-secret-token"
+	s.proxySecret = "test-proxy-secret"
 	var sawUser string
 	handler := s.authenticate(recordingHandler(&sawUser, nil))
+
+	// Without the proof: rejected.
 	req := httptest.NewRequest("GET", "/api/config", nil)
 	req.Header.Set("X-Hive-User", "clubanderson")
 	req.Header.Set("X-Hive-Role", "owner")
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("bare identity headers must be rejected (F2), got %d", w.Code)
+	}
+
+	// With the proof: trusted and identity preserved.
+	req = httptest.NewRequest("GET", "/api/config", nil)
+	req.Header.Set("X-Hive-User", "clubanderson")
+	req.Header.Set("X-Hive-Role", "owner")
+	req.Header.Set(proxyAuthHeader, "test-proxy-secret")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
-		t.Fatalf("hub-proxied request must be authorized, got %d", w.Code)
+		t.Fatalf("proxied request with proof must be authorized, got %d", w.Code)
 	}
 	if sawUser != "clubanderson" {
-		t.Errorf("hub-proxied identity must be preserved, got %q", sawUser)
+		t.Errorf("proxied identity must be preserved, got %q", sawUser)
 	}
 }
 

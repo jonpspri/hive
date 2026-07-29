@@ -560,6 +560,8 @@ func TestSecurityHeaders_WithAuthToken(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
 	srv := NewServer(0, logger)
 	srv.authToken = "secret-token"
+	srv.proxySecret = "proxy-secret"
+	srv.authToken = "secret-token"
 
 	// Authentication now lives in the authenticate middleware (moved out of
 	// securityHeaders so it runs before roleEnforcement); test it there.
@@ -601,14 +603,25 @@ func TestSecurityHeaders_WithAuthToken(t *testing.T) {
 		t.Errorf("internal token: code = %d, want 200", w.Code)
 	}
 
-	// Hub auth headers
+	// Hub auth headers: trusted ONLY alongside the shared-secret proof (F2).
 	req = httptest.NewRequest("GET", "/api/kick/scanner", nil)
 	req.Header.Set("X-Hive-User", "testuser")
 	req.Header.Set("X-Hive-Role", "owner")
 	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("hub auth without proxy proof: code = %d, want 401", w.Code)
+	}
+
+	// Hub auth headers with the proxy proof.
+	req = httptest.NewRequest("GET", "/api/kick/scanner", nil)
+	req.Header.Set("X-Hive-User", "testuser")
+	req.Header.Set("X-Hive-Role", "owner")
+	req.Header.Set(proxyAuthHeader, "proxy-secret")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
-		t.Errorf("hub auth: code = %d, want 200", w.Code)
+		t.Errorf("hub auth with proxy proof: code = %d, want 200", w.Code)
 	}
 }
 

@@ -229,6 +229,10 @@ Configure via the dashboard or the `/api/nous/*` endpoints. See `hive.yaml.examp
 | `/data` | Metrics, beads, logs, state |
 | `/secrets` | GitHub App key (if using App auth) |
 
+### Internal API trust
+
+:3002 only trusts `X-Hive-User`/`X-Hive-Role` identity headers when the request also carries `X-Hive-Proxy-Auth` matching a shared secret — proof the request traversed the trusted co-located proxy (F2). Set `HIVE_INTERNAL_SECRET` to provision the secret explicitly; when unset, a per-install random secret is generated and persisted root-only (`0600`) at `$HIVE_INTERNAL_SECRET_FILE` (default `/data/hive-internal-secret`), the volume the Node proxy and the Go API share, so both sides agree with no extra wiring. If no secret can be resolved the API fails closed: identity headers are never trusted.
+
 ## GitHub Auth
 
 Use a personal access token (simplest) or a GitHub App (recommended for production):

@@ -20,6 +20,47 @@ if (!DASHBOARD_TOKEN && process.env.NODE_ENV === 'production') {
   process.exit(1);
 }
 
+// F2: shared secret proving to the Go API on :3002 that a request carrying
+// X-Hive-User/X-Hive-Role identity headers actually traversed THIS proxy.
+// Precedence: HIVE_INTERNAL_SECRET, then a per-install random secret
+// persisted root-only (0600) at $HIVE_INTERNAL_SECRET_FILE (default
+// /data/hive-internal-secret) — the volume this proxy shares with the Go
+// process, so both sides agree with no extra wiring. Unresolvable → '' and
+// the Go side fails closed (identity headers are never trusted).
+function readInternalSecretFile(p) {
+  try {
+    return fs.readFileSync(p, 'utf8').trim();
+  } catch {
+    return ''; // absent or unreadable — caller generates or fails closed
+  }
+}
+
+function loadInternalSecret() {
+  if (process.env.HIVE_INTERNAL_SECRET) return process.env.HIVE_INTERNAL_SECRET.trim();
+  const p = process.env.HIVE_INTERNAL_SECRET_FILE || '/data/hive-internal-secret';
+  const existing = readInternalSecretFile(p);
+  if (existing) return existing;
+  const generated = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.writeFileSync(p, generated, { mode: 0o600, flag: 'wx' });
+    return generated;
+  } catch (err) {
+    if (err.code === 'EEXIST') {
+      // The Go API won the create race; read the value it is writing (retry
+      // briefly — the file exists a moment before its content lands).
+      for (let i = 0; i < 20; i++) {
+        const shared = readInternalSecretFile(p);
+        if (shared) return shared;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      }
+    }
+    console.error(`[SECURITY] cannot persist internal secret to ${p} (${err.message}); X-Hive-Proxy-Auth proof disabled — Go API fails closed`);
+    return '';
+  }
+}
+
+const INTERNAL_SECRET = loadInternalSecret();
+
 const app = express();
 app.disable('x-powered-by');
 
@@ -72,16 +113,25 @@ const apiProxy = createProxyMiddleware({
   changeOrigin: true,
   pathRewrite: (path) => `/api${path}`,
   on: {
-    proxyReq(proxyReq, req) {
+proxyReq(proxyReq, req) {
       if (req.headers.upgrade) return;
-      proxyReq.removeHeader('X-Hive-User');
+      // Strip any client-supplied identity/proof headers FIRST — a client
+      // must never mint its own identity or proxy proof; only this proxy
+      // may attach them downstream.
+proxyReq.removeHeader('X-Hive-User');
       proxyReq.removeHeader('X-Hive-Role');
-      if (DASHBOARD_TOKEN) {
-        proxyReq.setHeader('X-Hive-Internal', DASHBOARD_TOKEN);
-      } else {
-        proxyReq.removeHeader('X-Hive-Internal');
+      proxyReq.removeHeader('X-Hive-Proxy-Auth');
+if (DASHBOARD_TOKEN) {
+proxyReq.setHeader('X-Hive-Internal', DASHBOARD_TOKEN);
+} else {
+proxyReq.removeHeader('X-Hive-Internal');
       }
-    },
+      if (INTERNAL_SECRET) {
+        // F2: attach the proof the Go API on :3002 requires before it trusts
+        // identity headers (see authenticate in v2/pkg/dashboard/server.go).
+        proxyReq.setHeader('X-Hive-Proxy-Auth', INTERNAL_SECRET);
+      }
+},
     error(err, req, res) {
       console.error(`[proxy] ${req.method} ${req.url} → ${err.message}`);
       if (res.writeHead) {
