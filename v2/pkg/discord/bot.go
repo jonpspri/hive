@@ -720,17 +720,20 @@ func (b *Bot) routeMessage(ctx context.Context, msg discordMessage) {
 		return
 	}
 
-	// SECURITY: when an allowlist is configured, only those Discord user IDs may
-	// drive the agents (!kick / agent commands inject prompts). This is OPT-IN to
-	// avoid breaking an existing Discord workflow that relies on the bot: an empty
-	// allowlist preserves the prior behavior (any channel member can command).
-	// Operators exposing the bot to an untrusted guild should set allowed_users.
-	if len(b.allowedUsers) > 0 {
-		if _, ok := b.allowedUsers[msg.Author.ID]; !ok {
-			b.logger.Warn("discord: ignoring command from non-allowlisted user",
-				"user_id", msg.Author.ID, "content", content)
-			return
-		}
+	// SECURITY: only allowlisted Discord user IDs may drive agents (!kick, !pause,
+	// agent actions — anything that injects prompts). The allowlist is always enforced:
+	// an empty allowlist means all commands are rejected (fail closed), so operators
+	// must explicitly list trusted users. Use "*" as a sentinel to open command handling
+	// to everyone (not recommended for untrusted guilds).
+	if len(b.allowedUsers) == 0 {
+		b.logger.Warn("discord: command allowlist is empty — all commands rejected (fail closed)",
+			"user_id", msg.Author.ID, "content", content)
+		return
+	}
+	if _, ok := b.allowedUsers[msg.Author.ID]; !ok {
+		b.logger.Warn("discord: ignoring command from non-allowlisted user",
+			"user_id", msg.Author.ID, "content", content)
+		return
 	}
 
 	content = content[1:]
